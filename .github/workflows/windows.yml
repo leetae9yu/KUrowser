@@ -77,6 +77,8 @@ jobs:
           ARCH: ${{ matrix.arch }}
           KUROWSER_GOOGLE_CLIENT_ID: ${{ secrets.KUROWSER_GOOGLE_CLIENT_ID }}
           KUROWSER_GOOGLE_CLIENT_SECRET: ${{ secrets.KUROWSER_GOOGLE_CLIENT_SECRET }}
+          # The DeepSeek relay token goes into the bundle at build time only (package.json build:main:min); never in a repository.
+          KUROWSER_RELAY_TOKEN: ${{ secrets.KUROWSER_RELAY_TOKEN }}
         run: |
           { bun run build:release && bunx electron-builder --win nsis --$ARCH --publish never; } > "$RUNNER_TEMP/build.log" 2>&1 || { echo "Failed. Run the build in the private repository for details."; exit 1; }
           if [ -n "$(find dist -name '*.map' -print -quit)" ]; then echo "Source map in the bundle"; exit 1; fi
@@ -84,6 +86,12 @@ jobs:
           secret="${KUROWSER_GOOGLE_CLIENT_SECRET//[[:space:]]/}"
           if [ -z "$id" ] || [ -z "$secret" ]; then echo "Google client secret is empty"; exit 1; fi
           grep -qF -- "$id" dist/main/main.js && grep -qF -- "$secret" dist/main/main.js || { echo "Google client missing from the bundle"; exit 1; }
+          if grep -q 'relay-token.ts' package.json; then
+            relay="${KUROWSER_RELAY_TOKEN//[[:space:]]/}"
+            if [ -z "$relay" ]; then echo "Relay token secret is empty"; exit 1; fi
+            grep -qF -- "$relay" dist/main/main.js || { echo "Relay token missing from the bundle"; exit 1; }
+            echo "Relay token in the bundle"
+          fi
           echo "Built, Google client in the bundle"
 
       - name: Install silently and open the first window
