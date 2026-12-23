@@ -1,0 +1,88 @@
+name: iOS build
+run-name: iOS ${{ inputs.ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Source commit
+        required: true
+      testflight:
+        description: Sign and upload to TestFlight instead of the simulator test
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Logs and artifacts here are public. All output goes to a file; the log shows only lines of the form "PUBLIC <words>",
+# and the artifact is that file and the screenshots, encrypted to a key kept outside GitHub (.github/ios-log.pem).
+jobs:
+  build:
+    name: ${{ inputs.testflight && 'TestFlight' || 'Simulator' }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Get source
+        env:
+          DEPLOY_KEY: ${{ secrets.KUROWSER_DEV_DEPLOY_KEY }}
+          SOURCE_REF: ${{ inputs.ref }}
+        run: |
+          [[ "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "ref must be a full commit hash"; exit 1; }
+          umask 077
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/key"
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          git init -q .
+          git fetch -q --depth 1 git@github.com:leetae9yu/KUrowser-dev.git "$SOURCE_REF" > /dev/null 2>&1
+          git checkout -q FETCH_HEAD > /dev/null 2>&1
+          rm -rf .git "$RUNNER_TEMP/key"
+          mkdir -p "$RUNNER_TEMP/out"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+
+      - name: Build and test in the simulator
+        if: ${{ !inputs.testflight }}
+        run: |
+          code=0
+          bash .github/scripts/ios-simulator.sh "$RUNNER_TEMP/out" > "$RUNNER_TEMP/out/run.log" 2>&1 || code=$?
+          grep -E '^PUBLIC [a-z0-9 .=-]{1,80}$' "$RUNNER_TEMP/out/run.log" || true
+          echo "exit code $code"
+          exit "$code"
+
+      - name: Sign and upload to TestFlight
+        if: ${{ inputs.testflight }}
+        env:
+          KUROWSER_RELAY_TOKEN: ${{ secrets.KUROWSER_RELAY_TOKEN }}
+          DIST_P12_B64: ${{ secrets.KUROWSER_IOS_DIST_P12_B64 }}
+          DIST_P12_PASSWORD: ${{ secrets.KUROWSER_IOS_DIST_P12_PASSWORD }}
+          PROFILE_B64: ${{ secrets.KUROWSER_IOS_PROFILE_B64 }}
+          ASC_KEY_P8: ${{ secrets.KUROWSER_ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.KUROWSER_ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.KUROWSER_ASC_ISSUER_ID }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          code=0
+          bash .github/scripts/ios-testflight.sh "$RUNNER_TEMP/out" > "$RUNNER_TEMP/out/run.log" 2>&1 || code=$?
+          grep -E '^PUBLIC [a-z0-9 .=-]{1,80}$' "$RUNNER_TEMP/out/run.log" || true
+          echo "exit code $code"
+          exit "$code"
+
+      - name: Encrypt the log and screenshots
+        if: always()
+        run: |
+          tar -czf "$RUNNER_TEMP/out.tgz" -C "$RUNNER_TEMP/out" . > /dev/null 2>&1
+          openssl smime -encrypt -binary -aes256 -outform DER -in "$RUNNER_TEMP/out.tgz" -out out.der .github/ios-log.pem > /dev/null 2>&1 || { rm -f out.der; echo "encryption failed"; exit 1; }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: kurowser-ios-encrypted-log
+          path: out.der
+          if-no-files-found: warn
+          retention-days: 3
